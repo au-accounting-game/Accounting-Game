@@ -554,12 +554,25 @@ async clearAllData() {
         // for local testing, use localhost. For deployed version, use the production api url
         const isLocal = window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
         const apiBase = isLocal ? "http://localhost:8000" : "https://accounting-game.cse.eng.auburn.edu/api";
-        const response = await fetch(
-            `${apiBase}/admin/clear-data`,
-            { method: "DELETE" }
-        );
+       const response = await fetch(
+    `${apiBase}/admin/clear-data`,
+    {
+        method: "DELETE",
+        credentials: "include"
+    }
+);
+
+if (!response.ok) {
+    const error = await response.text();
+    throw new Error(`HTTP ${response.status}: ${error}`);
+}
+
+const result = await response.json();
+
+if (result.status !== "success") {
+    throw new Error("Server failed to clear data");
+}
         
-        const result = await response.json();
         if (result.status === "success") {
             const msg = this.add.text(
                 this.scale.width / 2, this.scale.height / 2,
