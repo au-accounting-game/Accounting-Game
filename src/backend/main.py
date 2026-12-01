@@ -531,10 +531,15 @@ async def fetch_user(request: Request):
 async def saml_sls(request: Request):
     req = prepare_fastapi_request(request)
     auth = OneLogin_Saml2_Auth(req, custom_base_path=SAML_PATH)
+
     url = auth.process_slo()
     errors = auth.get_errors()
+
     if errors:
         return Response(content=f"SLO error: {', '.join(errors)}", status_code=400)
+
+    request.session.clear()
+
     return RedirectResponse(url or '/')
 
 # initiates logout
