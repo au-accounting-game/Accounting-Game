@@ -542,7 +542,11 @@ async def saml_sls(request: Request):
 async def saml_logout(request: Request):
     req = prepare_fastapi_request(request)
     auth = OneLogin_Saml2_Auth(req, custom_base_path=SAML_PATH)
-    return RedirectResponse(auth.logout())
+
+    logout_url = auth.logout()
+    request.session.clear()
+
+    return RedirectResponse(logout_url)
 
 # for testing without Auburn SSO — works locally and on the server
 # --- Updated Fake Login that actually saves to DB ---
