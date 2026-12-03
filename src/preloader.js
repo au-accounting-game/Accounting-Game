@@ -1,3 +1,4 @@
+import { fetchBank } from "./questions/api";
 // Class to preload all the assets
 export class Preloader extends Phaser.Scene {
     constructor() {
@@ -130,7 +131,21 @@ export class Preloader extends Phaser.Scene {
         // by each of GM3Level1/2/3 in their own buildLevel() (each level
         // uses a different sheet/column layout), not here.
 
+        // Question banks from the API, fetched in the background. Games read
+        // registry "questionBanks" and fall back to the spreadsheet for any
+        // bank that is still null (not arrived yet, API down, or empty).
+        const questionBanks = {};
+        this.registry.set("questionBanks", questionBanks);
+        for (const bank of ["normal-balance", "five-elements", "normal-balance-2110", "five-elements-2110"]) {
+            questionBanks[bank] = null;
+            fetchBank(bank).then((rows) => { questionBanks[bank] = rows; });
+        }
+
         // --- Transition to Splash ---
-        this.scene.start("MainMenuScene");
+        // Dev server only: ?scene=AdminDash (or any scene key) jumps straight
+        // to that scene, since dashboards are otherwise gated behind SSO.
+        // import.meta.env.DEV is false in `npm run build`, so this is dropped.
+        const devScene = import.meta.env.DEV && new URLSearchParams(window.location.search).get("scene");
+        this.scene.start(devScene && this.scene.get(devScene) ? devScene : "MainMenuScene");
     }
 }

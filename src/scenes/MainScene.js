@@ -5,6 +5,7 @@ import { Ball } from "../gameobjects/Ball";
 import { Basket } from "../gameobjects/Basket";
 import { TooltipManager } from "../gameobjects/Tooltips";
 import * as XLSX from "xlsx";
+import { termColumnsFor } from "../questions/convert";
 
 export const base_url = import.meta.env.VITE_API_URL;
 
@@ -53,17 +54,19 @@ const DEFAULT_POINTS = 100;
 // term ("Cash - Assets"), so the ball doesn't add it again.
 const TERM_SOURCES = {
     default: {
-        game1: { sheet: "Normal Balance - All" },
-        game2: { sheet: "All" },
+        game1: { sheet: "Normal Balance - All", bank: "normal-balance" },
+        game2: { sheet: "All", bank: "five-elements" },
     },
     "ACCT 2110": {
         game1: {
             sheet: "Normal Balance-2110",
+            bank: "normal-balance-2110",
             tutorialSheet: "Normal 2110 - Tutorial",
             mix: { [DEBIT]: 0.64, [CREDIT]: 0.36 },
         },
         game2: {
             sheet: "5 Elements - 2110",
+            bank: "five-elements-2110",
             tutorialSheet: "5 Elements 2110-Tutorial",
             mix: {
                 [ASSETS]: 0.30,
@@ -385,15 +388,22 @@ this.scene.get("HudScene").update_correct_answers(
     termSource() {
         const courses = this.registry.get("courses") ?? [];
         const course = Object.keys(TERM_SOURCES).find((c) => courses.includes(c)) ?? "default";
-        const { sheet, tutorialSheet, mix } = TERM_SOURCES[course][this.game_key];
-        const sheetName = this.isTutorial && tutorialSheet ? tutorialSheet : sheet;
+        const { sheet, tutorialSheet, mix, bank } = TERM_SOURCES[course][this.game_key];
+        const tutorial = !!(this.isTutorial && tutorialSheet);
+        const sheetName = tutorial ? tutorialSheet : sheet;
 
         this.termColumnsBySheet[sheetName] ??= readTermColumns(this.workbook.Sheets[sheetName]);
-        const columns = this.termColumnsBySheet[sheetName];
+        // API bank when it has questions (tutorial names get " - <category>"
+        // appended), else the spreadsheet columns.
+        const columns = termColumnsFor(
+            this.registry.get("questionBanks")?.[bank],
+            this.termColumnsBySheet[sheetName],
+            { tutorial }
+        );
 
         const types = this.config.basket_types.filter((type) => columns[type]?.length);
         const weights = types.map((type) => mix?.[type] ?? columns[type].length);
-        return { columns, types, weights, answerInName: sheetName === tutorialSheet };
+        return { columns, types, weights, answerInName: tutorial };
     }
 
     // pick a column by weight, then a term from it, avoiding recent repeats

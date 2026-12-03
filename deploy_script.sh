@@ -65,6 +65,12 @@ cd "$API_LOCATION" || exit
 
 source venv/bin/activate
 
+log "Reminder: Clear/Restore Data needs migrate_add_data_backups.sql applied once by the DB owner (psql <db> -f src/backend/migrate_add_data_backups.sql)"
+log "Seeding question bank (skips banks that already have rows)..."
+if ! python seed_questions.py; then
+    log "⚠ Question seed failed — run migrate_add_game_questions.sql, then python seed_questions.py; games fall back to the spreadsheet meanwhile"
+fi
+
 nohup uvicorn main:app --reload --host 0.0.0.0 --port 8000 \
   > logs/api.log 2>&1 &
 

@@ -1,5 +1,7 @@
 import * as XLSX from "xlsx";
 import BaseGM3Scene, { ELEMENT_NAMES } from "./BaseGM3Scene";
+import { fetchBank } from "../questions/api";
+import { questionsToEffectRows } from "../questions/convert";
 import { orderByRecency, markSeen } from "../gameobjects/QuestionHistory";
 
 export default class GM3Level3 extends BaseGM3Scene {
@@ -40,89 +42,93 @@ export default class GM3Level3 extends BaseGM3Scene {
             volume: this.game.sfxVolume ?? 1,
         });
 
+        const apiRows = await fetchBank("effects-hard");
+        let rows = apiRows ? questionsToEffectRows(apiRows, { withNetIncome: true }) : null;
         const buf = this.cache.binary.get("excelData");
-        if (!buf) return this._failAndBack("Excel file not found.");
+        if (!rows && !buf) return this._failAndBack("Excel file not found.");
 
         try {
-            const wb = XLSX.read(buf, {
-                type: "array",
-                cellStyles: true,
-                cellHTML: true,
-            });
-            const sheetName = wb.SheetNames.find(
-                (n) => n.trim().toLowerCase() === "a=l+se - hard".toLowerCase()
-            );
-            if (!sheetName)
-                return this._failAndBack("Sheet 'A=L+SE - Hard' not found.");
-            const sh = wb.Sheets[sheetName];
-
-            const normalizeCode = (cell) => {
-                const raw = this._getCellText(cell);
-                const t = (raw ?? "").toString().trim().toUpperCase();
-                if (!t) return "NE";
-                if (t === "O" || t.includes("OPPOSITE")) return "O";
-                if (t === "NE" || t.includes("NO EFFECT") || t === "NONE")
-                    return "NE";
-                if (
-                    t === "U" ||
-                    t === "UP" ||
-                    t === "INCREASE" ||
-                    t === "INC" ||
-                    t === "RISE"
-                )
-                    return "U";
-                if (
-                    /[+\uFF0B]/.test(t) ||
-                    t.includes("PLUS") ||
-                    t.includes("POSITIVE")
-                )
-                    return "U";
-                if (
-                    /[-\u2212\u2012\u2013\u2014\u2015]/.test(t) ||
-                    t.includes("MINUS") ||
-                    t.includes("NEGATIVE")
-                )
-                    return "O";
-                return "NE";
-            };
-
-            const rows = [];
-            let emptyStreak = 0;
-            const MAX_SCAN_ROWS = 2000;
-
-            for (let r = 4; r <= MAX_SCAN_ROWS; r++) {
-                const qCell = sh[`G${r}`];
-                const q = this._getCellText(qCell);
-
-                const asset = normalizeCode(sh[`C${r}`]);
-                const liab = normalizeCode(sh[`D${r}`]);
-                const se = normalizeCode(sh[`E${r}`]);
-                const ni = normalizeCode(sh[`F${r}`]);
-
-                const rowAllBlank =
-                    !q &&
-                    asset === "NE" &&
-                    liab === "NE" &&
-                    se === "NE" &&
-                    ni === "NE";
-                if (rowAllBlank) {
-                    emptyStreak++;
-                    if (emptyStreak >= 10) break;
-                    else continue;
-                } else emptyStreak = 0;
-
-                if (!q) continue;
-
-                rows.push({
-                    question: q,
-                    correct: { Asset: asset, Liability: liab, SE: se, NI: ni },
+            if (!rows) {
+                const wb = XLSX.read(buf, {
+                    type: "array",
+                    cellStyles: true,
+                    cellHTML: true,
                 });
-            }
-
-            if (!rows.length)
-                return this._failAndBack(
-                    "No valid questions found in the sheet."
+                const sheetName = wb.SheetNames.find(
+                    (n) => n.trim().toLowerCase() === "a=l+se - hard".toLowerCase()
                 );
+                if (!sheetName)
+                    return this._failAndBack("Sheet 'A=L+SE - Hard' not found.");
+                const sh = wb.Sheets[sheetName];
+
+                const normalizeCode = (cell) => {
+                    const raw = this._getCellText(cell);
+                    const t = (raw ?? "").toString().trim().toUpperCase();
+                    if (!t) return "NE";
+                    if (t === "O" || t.includes("OPPOSITE")) return "O";
+                    if (t === "NE" || t.includes("NO EFFECT") || t === "NONE")
+                        return "NE";
+                    if (
+                        t === "U" ||
+                        t === "UP" ||
+                        t === "INCREASE" ||
+                        t === "INC" ||
+                        t === "RISE"
+                    )
+                        return "U";
+                    if (
+                        /[+\uFF0B]/.test(t) ||
+                        t.includes("PLUS") ||
+                        t.includes("POSITIVE")
+                    )
+                        return "U";
+                    if (
+                        /[-\u2212\u2012\u2013\u2014\u2015]/.test(t) ||
+                        t.includes("MINUS") ||
+                        t.includes("NEGATIVE")
+                    )
+                        return "O";
+                    return "NE";
+                };
+
+                rows = [];
+                let emptyStreak = 0;
+                const MAX_SCAN_ROWS = 2000;
+
+                for (let r = 4; r <= MAX_SCAN_ROWS; r++) {
+                    const qCell = sh[`G${r}`];
+                    const q = this._getCellText(qCell);
+
+                    const asset = normalizeCode(sh[`C${r}`]);
+                    const liab = normalizeCode(sh[`D${r}`]);
+                    const se = normalizeCode(sh[`E${r}`]);
+                    const ni = normalizeCode(sh[`F${r}`]);
+
+                    const rowAllBlank =
+                        !q &&
+                        asset === "NE" &&
+                        liab === "NE" &&
+                        se === "NE" &&
+                        ni === "NE";
+                    if (rowAllBlank) {
+                        emptyStreak++;
+                        if (emptyStreak >= 10) break;
+                        else continue;
+                    } else emptyStreak = 0;
+
+                    if (!q) continue;
+
+                    rows.push({
+                        question: q,
+                        correct: { Asset: asset, Liability: liab, SE: se, NI: ni },
+                    });
+                }
+
+                if (!rows.length)
+                    return this._failAndBack(
+                        "No valid questions found in the sheet."
+                    );
+            }
 
             const isLocal = window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
             this.apiBase = isLocal ? "http://localhost:8000" : "https://accounting-game.cse.eng.auburn.edu/api";

@@ -16,6 +16,8 @@ from onelogin.saml2.auth import OneLogin_Saml2_Auth
 from onelogin.saml2.utils import OneLogin_Saml2_Utils
 
 from stat_queries import *
+from psycopg2.extras import Json
+from question_banks import BANKS, validate_answer
 
 # for downloading the excel files 
 import io
@@ -61,6 +63,16 @@ async def lifespan(app: FastAPI):
     if pool:
         pool.closeall()
         pool = None
+
+def require_admin(request: Request) -> str:
+    """Return the session userid; raise 401 if not logged in, 403 if not admin."""
+    userid = request.session.get("userid")
+    if not userid:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    if request.session.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return userid
+
 
 app = FastAPI(lifespan=lifespan, title="Arcade Leaderboard & Analytics API", version="2.0")
 
@@ -845,14 +857,10 @@ def register_profile(payload: dict = Body(...)):
     finally:
         pool.putconn(conn)
 
-# clear all student data
+# clear all student data (a backup of it is saved first, in the same transaction)
 @app.delete("/admin/clear-data", tags=["Admin"])
 async def clear_data(request: Request):
-    if not request.session.get("userid"):
-        raise HTTPException(status_code=401, detail="Not authenticated")
-
-    if request.session.get("role") != "admin":
-        raise HTTPException(status_code=403, detail="Admin access required")
+    admin_id = require_admin(request)
 
     if pool is None:
         raise HTTPException(status_code=500, detail="DB not initialized")
@@ -862,7 +870,48 @@ async def clear_data(request: Request):
     try:
         with conn:
             with conn.cursor() as cur:
-                cur.execute("TRUNCATE public.game_analytics, public.player_profiles CASCADE;")
+                # Serialize concurrent clears/restores.
+                cur.execute("LOCK TABLE public.data_backups IN EXCLUSIVE MODE;")
+                # An empty clear must not destroy the existing backup.
+                cur.execute("""
+                    SELECT EXISTS (SELECT 1 FROM public.player_profiles)
+                        OR EXISTS (SELECT 1 FROM public.game_analytics)
+                        OR EXISTS (SELECT 1 FROM public.gm3_question_history);
+                """)
+                if not cur.fetchone()[0]:
+                    return {"status": "success", "message": "Nothing to clear"}
+                # Only the last clear is kept; cascades to the backup_* tables.
+                cur.execute("DELETE FROM public.data_backups;")
+                cur.execute("""
+                    INSERT INTO public.data_backups (cleared_by, profile_count, game_count)
+                    VALUES (%s,
+                            (SELECT count(*) FROM public.player_profiles),
+                            (SELECT count(*) FROM public.game_analytics))
+                    RETURNING id;
+                """, (admin_id,))
+                backup_id = cur.fetchone()[0]
+                cur.execute("""
+                    INSERT INTO public.backup_player_profiles
+                        (backup_id, username, first_name, last_name, section, first_login_at)
+                    SELECT %s, username, first_name, last_name, section, first_login_at
+                    FROM public.player_profiles;
+                """, (backup_id,))
+                cur.execute("""
+                    INSERT INTO public.backup_game_analytics
+                        (backup_id, username, game, score, time_played, played_at)
+                    SELECT %s, username, game, score, time_played, played_at
+                    FROM public.game_analytics;
+                """, (backup_id,))
+                cur.execute("""
+                    INSERT INTO public.backup_gm3_question_history
+                        (backup_id, username, bank, question, seen_at)
+                    SELECT %s, username, bank, question, seen_at
+                    FROM public.gm3_question_history;
+                """, (backup_id,))
+                # game_app has no TRUNCATE privilege, so delete in FK-safe order.
+                cur.execute("DELETE FROM public.gm3_question_history;")
+                cur.execute("DELETE FROM public.game_analytics;")
+                cur.execute("DELETE FROM public.player_profiles;")
 
         return {"status": "success", "message": "All data cleared"}
 
@@ -871,5 +920,253 @@ async def clear_data(request: Request):
         logger.exception("Clear Data failed")
         raise HTTPException(status_code=500, detail="Database operation failed")
 
+    finally:
+        pool.putconn(conn)
+
+
+@app.get("/admin/backup", tags=["Admin"])
+async def get_backup(request: Request):
+    require_admin(request)
+
+    if pool is None:
+        raise HTTPException(status_code=500, detail="DB not initialized")
+
+    conn = pool.getconn()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT cleared_at, cleared_by, profile_count, game_count,
+                           restored_at, restored_by
+                    FROM public.data_backups ORDER BY id DESC LIMIT 1;
+                """)
+                row = cur.fetchone()
+        if row is None:
+            return {"backup": None}
+        return {"backup": {
+            "cleared_at": row[0].isoformat() if row[0] else None,
+            "cleared_by": row[1],
+            "profile_count": row[2],
+            "game_count": row[3],
+            "restored_at": row[4].isoformat() if row[4] else None,
+            "restored_by": row[5],
+        }}
+    except Exception:
+        logger.exception("Get backup failed")
+        raise HTTPException(status_code=500, detail="Database operation failed")
+    finally:
+        pool.putconn(conn)
+
+
+@app.post("/admin/backup/restore", tags=["Admin"])
+async def restore_backup(request: Request):
+    admin_id = require_admin(request)
+
+    if pool is None:
+        raise HTTPException(status_code=500, detail="DB not initialized")
+
+    conn = pool.getconn()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("LOCK TABLE public.data_backups IN EXCLUSIVE MODE;")
+                # Row lock so concurrent restores can't both pass the check.
+                cur.execute("""
+                    SELECT id, restored_at FROM public.data_backups
+                    ORDER BY id DESC LIMIT 1 FOR UPDATE;
+                """)
+                row = cur.fetchone()
+                if row is None:
+                    raise HTTPException(status_code=404, detail="No backup to restore")
+                backup_id, restored_at = row
+                if restored_at is not None:
+                    raise HTTPException(status_code=409, detail="This backup was already restored")
+
+                cur.execute("""
+                    INSERT INTO public.player_profiles
+                        (username, first_name, last_name, section, first_login_at)
+                    SELECT username, first_name, last_name, section, first_login_at
+                    FROM public.backup_player_profiles WHERE backup_id = %s
+                    ON CONFLICT (username) DO NOTHING;
+                """, (backup_id,))
+                restored_profiles = cur.rowcount
+                cur.execute("""
+                    INSERT INTO public.game_analytics
+                        (username, game, score, time_played, played_at)
+                    SELECT username, game, score, time_played, played_at
+                    FROM public.backup_game_analytics WHERE backup_id = %s;
+                """, (backup_id,))
+                restored_games = cur.rowcount
+                cur.execute("""
+                    INSERT INTO public.gm3_question_history
+                        (username, bank, question, seen_at)
+                    SELECT username, bank, question, seen_at
+                    FROM public.backup_gm3_question_history WHERE backup_id = %s
+                    ON CONFLICT (username, bank, question) DO NOTHING;
+                """, (backup_id,))
+                cur.execute("""
+                    UPDATE public.data_backups SET restored_at = NOW(), restored_by = %s
+                    WHERE id = %s;
+                """, (admin_id, backup_id))
+
+        return {"status": "success",
+                "restored_profiles": restored_profiles,
+                "restored_games": restored_games}
+
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Restore backup failed")
+        raise HTTPException(status_code=500, detail="Database operation failed")
+    finally:
+        pool.putconn(conn)
+
+
+# ---------------------------------------------------------------------------
+# Game questions (Answer Sheet)
+# ---------------------------------------------------------------------------
+
+class QuestionIn(BaseModel):
+    prompt: str
+    answer: dict
+
+
+def _question_row(row):
+    return {"id": row[0], "bank": row[1], "prompt": row[2], "answer": row[3], "sort_order": row[4]}
+
+
+_Q_COLS = "id, bank, prompt, answer, sort_order"
+
+
+def _clean_question(bank: str, body: QuestionIn):
+    prompt = body.prompt.strip()
+    if not prompt:
+        raise HTTPException(status_code=422, detail="Question text is required")
+    try:
+        answer = validate_answer(bank, body.answer)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    return prompt, answer
+
+
+@app.get("/questions/banks", tags=["Questions"])
+async def list_banks():
+    if pool is None:
+        raise HTTPException(status_code=500, detail="DB not initialized")
+    conn = pool.getconn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT bank, count(*) FROM public.game_questions GROUP BY bank")
+            counts = dict(cur.fetchall())
+        conn.rollback()
+        return [
+            {"bank": key, "label": spec["label"], "kind": spec["kind"],
+             "categories": spec["categories"], "count": counts.get(key, 0)}
+            for key, spec in BANKS.items()
+        ]
+    finally:
+        pool.putconn(conn)
+
+
+@app.get("/questions/{bank}", tags=["Questions"])
+async def get_questions(bank: str):
+    if bank not in BANKS:
+        raise HTTPException(status_code=404, detail="Unknown question bank")
+    if pool is None:
+        raise HTTPException(status_code=500, detail="DB not initialized")
+    conn = pool.getconn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {_Q_COLS} FROM public.game_questions WHERE bank = %s ORDER BY sort_order, id",
+                (bank,),
+            )
+            rows = cur.fetchall()
+        conn.rollback()
+        return [_question_row(r) for r in rows]
+    finally:
+        pool.putconn(conn)
+
+
+@app.post("/admin/questions/{bank}", status_code=201, tags=["Admin"])
+async def create_question(bank: str, body: QuestionIn, request: Request):
+    require_admin(request)
+    if bank not in BANKS:
+        raise HTTPException(status_code=404, detail="Unknown question bank")
+    prompt, answer = _clean_question(bank, body)
+    if pool is None:
+        raise HTTPException(status_code=500, detail="DB not initialized")
+    conn = pool.getconn()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO public.game_questions (bank, prompt, answer, sort_order) "
+                    "VALUES (%s, %s, %s, "
+                    "(SELECT COALESCE(MAX(sort_order), 0) + 1 FROM public.game_questions WHERE bank = %s)) "
+                    f"RETURNING {_Q_COLS}",
+                    (bank, prompt, Json(answer), bank),
+                )
+                return _question_row(cur.fetchone())
+    except psycopg2.errors.UniqueViolation:
+        raise HTTPException(status_code=409, detail="Question already exists in this bank")
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Create question failed")
+        raise HTTPException(status_code=500, detail="Database operation failed")
+    finally:
+        pool.putconn(conn)
+
+
+@app.put("/admin/questions/{question_id}", tags=["Admin"])
+async def update_question(question_id: int, body: QuestionIn, request: Request):
+    require_admin(request)
+    if pool is None:
+        raise HTTPException(status_code=500, detail="DB not initialized")
+    conn = pool.getconn()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT bank FROM public.game_questions WHERE id = %s", (question_id,))
+                found = cur.fetchone()
+                if not found:
+                    raise HTTPException(status_code=404, detail="Question not found")
+                prompt, answer = _clean_question(found[0], body)
+                cur.execute(
+                    "UPDATE public.game_questions SET prompt = %s, answer = %s, updated_at = NOW() "
+                    f"WHERE id = %s RETURNING {_Q_COLS}",
+                    (prompt, Json(answer), question_id),
+                )
+                return _question_row(cur.fetchone())
+    except psycopg2.errors.UniqueViolation:
+        raise HTTPException(status_code=409, detail="Question already exists in this bank")
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Update question failed")
+        raise HTTPException(status_code=500, detail="Database operation failed")
+    finally:
+        pool.putconn(conn)
+
+
+@app.delete("/admin/questions/{question_id}", tags=["Admin"])
+async def delete_question(question_id: int, request: Request):
+    require_admin(request)
+    if pool is None:
+        raise HTTPException(status_code=500, detail="DB not initialized")
+    conn = pool.getconn()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM public.game_questions WHERE id = %s", (question_id,))
+                if cur.rowcount == 0:
+                    raise HTTPException(status_code=404, detail="Question not found")
+        return {"status": "success"}
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Delete question failed")
+        raise HTTPException(status_code=500, detail="Database operation failed")
     finally:
         pool.putconn(conn)
