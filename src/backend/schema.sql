@@ -91,6 +91,63 @@ CREATE TABLE IF NOT EXISTS public.gm3_question_history (
     UNIQUE (username, bank, question)
 );
 
+-- Questions the games play, editable by admins from the Answer Sheet.
+-- Seeded from the spreadsheet with seed_questions.py.
+CREATE TABLE IF NOT EXISTS public.game_questions (
+    id SERIAL PRIMARY KEY,
+    bank TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    answer JSONB NOT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE (bank, prompt)
+);
+
+CREATE INDEX IF NOT EXISTS idx_game_questions_bank_sort ON public.game_questions (bank, sort_order);
+
+-- Backup of the last "Clear All Data" (at most one row in data_backups).
+-- Backup tables mirror the live ones plus backup_id; no unique constraints
+-- or foreign keys to live tables, so they can hold any snapshot.
+CREATE TABLE IF NOT EXISTS public.data_backups (
+    id SERIAL PRIMARY KEY,
+    cleared_at TIMESTAMPTZ DEFAULT NOW(),
+    cleared_by TEXT,
+    profile_count INT NOT NULL,
+    game_count INT NOT NULL,
+    restored_at TIMESTAMPTZ,
+    restored_by TEXT
+);
+
+CREATE TABLE IF NOT EXISTS public.backup_player_profiles (
+    backup_id INT NOT NULL REFERENCES public.data_backups(id) ON DELETE CASCADE,
+    username VARCHAR(100),
+    first_name VARCHAR(100),
+    last_name VARCHAR(100),
+    section VARCHAR(50),
+    first_login_at TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS public.backup_game_analytics (
+    backup_id INT NOT NULL REFERENCES public.data_backups(id) ON DELETE CASCADE,
+    username VARCHAR(100),
+    game TEXT,
+    score INTEGER,
+    time_played INTEGER,
+    played_at TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS public.backup_gm3_question_history (
+    backup_id INT NOT NULL REFERENCES public.data_backups(id) ON DELETE CASCADE,
+    username VARCHAR(100),
+    bank VARCHAR(20),
+    question TEXT,
+    seen_at TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_backup_profiles_bid ON public.backup_player_profiles(backup_id);
+CREATE INDEX IF NOT EXISTS idx_backup_games_bid ON public.backup_game_analytics(backup_id);
+CREATE INDEX IF NOT EXISTS idx_backup_gm3_bid ON public.backup_gm3_question_history(backup_id);
+
 -- PERMISSIONS & GRANTS
 -- updated for the new table set ups
 
@@ -107,6 +164,11 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE game_analytics TO game_app;
 GRANT USAGE, SELECT, UPDATE ON SEQUENCE public.game_analytics_id_seq TO game_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE gm3_question_history TO game_app;
 GRANT USAGE, SELECT, UPDATE ON SEQUENCE public.gm3_question_history_id_seq TO game_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE game_questions TO game_app;
+GRANT USAGE, SELECT, UPDATE ON SEQUENCE public.game_questions_id_seq TO game_app;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.data_backups, public.backup_player_profiles, public.backup_game_analytics, public.backup_gm3_question_history TO game_app;
+GRANT USAGE, SELECT, UPDATE ON SEQUENCE public.data_backups_id_seq TO game_app;
 
 ALTER DEFAULT PRIVILEGES IN SCHEMA public
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO game_app;

@@ -28,6 +28,7 @@ import GM3PauseScene from "./scenes/GM3PauseScene";
 // login and dashboards for testing
 import  ProfessorDash  from "./scenes/ProfessorDash.js";
 import  AdminDash  from "./scenes/AdminDash.js";
+import AdminAnswerSheet from "./scenes/AdminAnswerSheet.js";
 
 import LoginScreen from "./scenes/LoginScreen";
 
@@ -86,6 +87,7 @@ const config = {
     LoginScreen,
     ProfessorDash,
     AdminDash,
+    AdminAnswerSheet,
   ],
 };
 

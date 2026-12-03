@@ -1,5 +1,7 @@
 import * as XLSX from "xlsx";
 import BaseGM3Scene, { ELEMENT_NAMES } from "./BaseGM3Scene";
+import { fetchBank } from "../questions/api";
+import { questionsToEffectRows } from "../questions/convert";
 import { orderByRecency, markSeen } from "../gameobjects/QuestionHistory";
 
 // Two variants of the Effect of Transactions game share this scene:
@@ -44,51 +46,55 @@ export default class GM3Level2 extends BaseGM3Scene {
 
   async buildLevel() {
     this.sound.play("game3", { loop: true, volume: this.game.sfxVolume ?? 1 });
+    const apiRows = await fetchBank("effects-medium");
+    let rows = apiRows ? questionsToEffectRows(apiRows, { withNetIncome: this.withNetIncome }) : null;
     const buf = this.cache.binary.get("excelData");
-    if (!buf) return this._failAndBack("Excel file not found.");
+    if (!rows && !buf) return this._failAndBack("Excel file not found.");
 
     try {
-      const wb = XLSX.read(buf, { type: "array", cellStyles: true, cellHTML: true });
-      const sheetName = wb.SheetNames.find(n => n.trim().toLowerCase() === "a=l+se - medium".toLowerCase());
-      if (!sheetName) return this._failAndBack("Sheet 'A=L+SE - Medium' not found.");
-      const sh = wb.Sheets[sheetName];
+      if (!rows) {
+        const wb = XLSX.read(buf, { type: "array", cellStyles: true, cellHTML: true });
+        const sheetName = wb.SheetNames.find(n => n.trim().toLowerCase() === "a=l+se - medium".toLowerCase());
+        if (!sheetName) return this._failAndBack("Sheet 'A=L+SE - Medium' not found.");
+        const sh = wb.Sheets[sheetName];
 
-      // Normalize any cell into "+", "-", or "No Effect"
-      const normalizeSign = (cell) => {
-        const raw = this._getCellText(cell);
-        const t = (raw ?? "").toString().trim().toUpperCase();
-        if (/[+\uFF0B]/.test(t) || t.includes("PLUS") || t.includes("POSITIVE") || t === "U" || t === "UP" || t.includes("INCREASE")) return "+";
-        if (/[-\u2212\u2012\u2013\u2014\u2015]/.test(t) || t.includes("MINUS") || t.includes("NEGATIVE") || t === "O" || t.includes("OPPOSITE") || t.includes("DECREASE")) return "-";
-        // Treat blanks and "NE"/"NO EFFECT"/"NONE" as "No Effect"
-        return "No Effect";
-      };
+        // Normalize any cell into "+", "-", or "No Effect"
+        const normalizeSign = (cell) => {
+          const raw = this._getCellText(cell);
+          const t = (raw ?? "").toString().trim().toUpperCase();
+          if (/[+\uFF0B]/.test(t) || t.includes("PLUS") || t.includes("POSITIVE") || t === "U" || t === "UP" || t.includes("INCREASE")) return "+";
+          if (/[-\u2212\u2012\u2013\u2014\u2015]/.test(t) || t.includes("MINUS") || t.includes("NEGATIVE") || t === "O" || t.includes("OPPOSITE") || t.includes("DECREASE")) return "-";
+          // Treat blanks and "NE"/"NO EFFECT"/"NONE" as "No Effect"
+          return "No Effect";
+        };
 
-      const rows = [];
-      let emptyStreak = 0;
-      const MAX_SCAN_ROWS = 2000;
+        rows = [];
+        let emptyStreak = 0;
+        const MAX_SCAN_ROWS = 2000;
 
-      for (let r = 4; r <= MAX_SCAN_ROWS; r++) {
-        const qCell = sh[`G${r}`];
-        const q = this._getCellText(qCell);
+        for (let r = 4; r <= MAX_SCAN_ROWS; r++) {
+          const qCell = sh[`G${r}`];
+          const q = this._getCellText(qCell);
 
-        const asset = normalizeSign(sh[`C${r}`]);
-        const liab  = normalizeSign(sh[`D${r}`]);
-        const se    = normalizeSign(sh[`E${r}`]);
-        const ni    = normalizeSign(sh[`F${r}`]);
+          const asset = normalizeSign(sh[`C${r}`]);
+          const liab  = normalizeSign(sh[`D${r}`]);
+          const se    = normalizeSign(sh[`E${r}`]);
+          const ni    = normalizeSign(sh[`F${r}`]);
 
-        const rowAllBlank = (!q && asset === "No Effect" && liab === "No Effect" && se === "No Effect" && ni === "No Effect");
-        if (rowAllBlank) { emptyStreak++; if (emptyStreak >= 10) break; else continue; }
-        else emptyStreak = 0;
+          const rowAllBlank = (!q && asset === "No Effect" && liab === "No Effect" && se === "No Effect" && ni === "No Effect");
+          if (rowAllBlank) { emptyStreak++; if (emptyStreak >= 10) break; else continue; }
+          else emptyStreak = 0;
 
-        if (!q) continue;
+          if (!q) continue;
 
-        const correct = this.withNetIncome
-          ? { Asset: asset, Liability: liab, SE: se, NI: ni }
-          : { Asset: asset, Liability: liab, SE: se };
-        rows.push({ question: q, correct });
+          const correct = this.withNetIncome
+            ? { Asset: asset, Liability: liab, SE: se, NI: ni }
+            : { Asset: asset, Liability: liab, SE: se };
+          rows.push({ question: q, correct });
+        }
+
+        if (!rows.length) return this._failAndBack("No valid questions found in the sheet.");
       }
-
-      if (!rows.length) return this._failAndBack("No valid questions found in the sheet.");
 
       const isLocal = window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
       this.apiBase = isLocal ? "http://localhost:8000" : "https://accounting-game.cse.eng.auburn.edu/api";

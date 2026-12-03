@@ -1,5 +1,7 @@
 import * as XLSX from "xlsx";
 import BaseGM3Scene from "./BaseGM3Scene";
+import { fetchBank } from "../questions/api";
+import { questionsToEasyRows } from "../questions/convert";
 import { orderByRecency, markSeen } from "../gameobjects/QuestionHistory";
 
 export default class GM3Level1 extends BaseGM3Scene {
@@ -48,57 +50,61 @@ export default class GM3Level1 extends BaseGM3Scene {
     // 1. Audio and Excel File Loading
     // -------------------------------------------------------------------------
     this.sound.play("game3", { loop: true, volume: this.game.sfxVolume ?? 1 });
-    const buf = this.cache.binary.get("excelData");
-    if (!buf) return this._failAndBack("Excel file not found.");
+    const apiRows = await fetchBank("equation-easy");
+    let rows = apiRows ? questionsToEasyRows(apiRows) : null;
+    if (!rows) {
+      const buf = this.cache.binary.get("excelData");
+      if (!buf) return this._failAndBack("Excel file not found.");
 
-    const wb = XLSX.read(buf, { type: "array", cellStyles: true, cellHTML: true });
-    const sheetName = wb.SheetNames.find(n => n.trim().toLowerCase() === "a=l+se - easy".toLowerCase());
-    if (!sheetName) return this._failAndBack("Sheet 'A=L+SE - Easy' not found.");
-    const sh = wb.Sheets[sheetName];
+      const wb = XLSX.read(buf, { type: "array", cellStyles: true, cellHTML: true });
+      const sheetName = wb.SheetNames.find(n => n.trim().toLowerCase() === "a=l+se - easy".toLowerCase());
+      if (!sheetName) return this._failAndBack("Sheet 'A=L+SE - Easy' not found.");
+      const sh = wb.Sheets[sheetName];
 
-    // -------------------------------------------------------------------------
-    // 2. Parsing Questions from Excel
-    // -------------------------------------------------------------------------
-    const rows = [];
-    let emptyStreak = 0;
-    const MAX_SCAN_ROWS = 2000;
+      // -------------------------------------------------------------------------
+      // 2. Parsing Questions from Excel
+      // -------------------------------------------------------------------------
+      rows = [];
+      let emptyStreak = 0;
+      const MAX_SCAN_ROWS = 2000;
 
 
     
-    //This expects:
-    //Column F: The Question Text
-    //Column K: The Correct Answer (Number only)
-    for (let r = 4; r <= MAX_SCAN_ROWS; r++) {
-      const qCell = sh[`F${r}`]; 
-      const aCell = sh[`K${r}`]; 
+      //This expects:
+      //Column F: The Question Text
+      //Column K: The Correct Answer (Number only)
+      for (let r = 4; r <= MAX_SCAN_ROWS; r++) {
+        const qCell = sh[`F${r}`]; 
+        const aCell = sh[`K${r}`]; 
 
-      const question = this._getCellText(qCell);
-      const rawAnswer = this._getCellText(aCell);
+        const question = this._getCellText(qCell);
+        const rawAnswer = this._getCellText(aCell);
 
-      //Stop if we hit 10 completely empty rows
-      //a checker to prevent overscanning 
-      if (!question && !rawAnswer) {
-        emptyStreak++; 
-        if (emptyStreak >= 10) break; 
-        continue;
-      } 
-      emptyStreak = 0;
+        //Stop if we hit 10 completely empty rows
+        //a checker to prevent overscanning 
+        if (!question && !rawAnswer) {
+          emptyStreak++; 
+          if (emptyStreak >= 10) break; 
+          continue;
+        } 
+        emptyStreak = 0;
 
-      //Clean the answer: remove $, commas, spaces, letters, etc
-      //e.g., "$1,200" -> "1200"
-      //not really needed for current version but here in case of updates 
-      const numericCorrect = rawAnswer.replace(/[^0-9]/g, '');
+        //Clean the answer: remove $, commas, spaces, letters, etc
+        //e.g., "$1,200" -> "1200"
+        //not really needed for current version but here in case of updates 
+        const numericCorrect = rawAnswer.replace(/[^0-9]/g, '');
 
-      //Only add row if we have a question AND a valid numeric answer
-      if (question && numericCorrect.length > 0) {
-        rows.push({ 
-          question: question, 
-          correctAnswer: numericCorrect 
-        });
+        //Only add row if we have a question AND a valid numeric answer
+        if (question && numericCorrect.length > 0) {
+          rows.push({ 
+            question: question, 
+            correctAnswer: numericCorrect 
+          });
+        }
       }
-    }
 
-    if (!rows.length) return this._failAndBack("No valid questions found. Check Col F (Question) and Col K (Answer).");
+      if (!rows.length) return this._failAndBack("No valid questions found. Check Col F (Question) and Col K (Answer).");
+    }
 
     const isLocal = window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
     this.apiBase = isLocal ? "http://localhost:8000" : "https://accounting-game.cse.eng.auburn.edu/api";
